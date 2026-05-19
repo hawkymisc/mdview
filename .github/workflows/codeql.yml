@@ -22,6 +22,11 @@ jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
     runs-on: ubuntu-latest
+    # CodeQL は public repo (hawkymisc/mdview) でのみ実行する。
+    # private dev repo (mdview-dev) は GitHub Advanced Security が無効で
+    # Code scanning が利用できないため、常に "configuration error" で
+    # 失敗する。private 側では skip する。
+    if: github.repository == 'hawkymisc/mdview'
     timeout-minutes: 15
     permissions:
       # CodeQL のアラートを GitHub Security タブに書き込むのに必要
