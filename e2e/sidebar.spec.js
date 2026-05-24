@@ -95,6 +95,53 @@ test.describe("サイドバー: デスクトップ初期表示", () => {
   });
 });
 
+test.describe("サイドバー: セクション順序とファイル一覧 collapsible", () => {
+  test("ファイル一覧が目次の上に表示される", async ({ page, mdview }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(mdview.baseUrl);
+    const sections = page.locator(".mdview-sidebar .mdview-sidebar-section");
+    await expect(sections.first()).toHaveClass(/mdview-files-section/);
+    // 2 つ目のセクションが目次 (mdview-toc-heading を持つ)
+    await expect(sections.nth(1).locator("#mdview-toc-heading")).toBeVisible();
+  });
+
+  test("ファイル一覧の▾ボタンで折りたたみ + localStorage 永続化", async ({
+    page,
+    mdview,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(mdview.baseUrl);
+    const filesToggle = page.locator(".mdview-files-toggle");
+    const filesSection = page.locator(".mdview-files-section");
+    const filesNav = page.locator(".mdview-files");
+
+    await expect(filesToggle).toHaveAttribute("aria-expanded", "true");
+    await expect(filesNav).toBeVisible();
+
+    await filesToggle.click();
+    await expect(filesToggle).toHaveAttribute("aria-expanded", "false");
+    await expect(filesSection).toHaveAttribute("data-collapsed", "true");
+    await expect(filesNav).toBeHidden();
+
+    await page.reload();
+    await expect(page.locator(".mdview-files-toggle")).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+    await expect(page.locator(".mdview-files")).toBeHidden();
+  });
+
+  test("再度▾ボタンで展開する (冪等)", async ({ page, mdview }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(mdview.baseUrl);
+    const filesToggle = page.locator(".mdview-files-toggle");
+    await filesToggle.click();
+    await filesToggle.click();
+    await expect(filesToggle).toHaveAttribute("aria-expanded", "true");
+    await expect(page.locator(".mdview-files")).toBeVisible();
+  });
+});
+
 test.describe("サイドバー: 折りたたみ + localStorage 永続化", () => {
   test("トグルボタンで折りたたまれる + リロード後も維持", async ({
     page,
@@ -232,6 +279,63 @@ test.describe("SPA ファイル遷移", () => {
     await expect(
       page.locator("main.markdown-body h1", { hasText: "概要" }),
     ).toBeVisible();
+  });
+});
+
+test.describe("サイドバー: ディレクトリ階層インデント", () => {
+  // 同階層のファイル (例: sibling.md) と、サブディレクトリ配下のファイル (例: guides/basics.md)
+  // で、リンクの left padding が異なり、後者がインデントされて階層が視覚化されることを検証する。
+  test("サブディレクトリ配下のファイルは同階層よりインデントされている", async ({
+    page,
+    mdview,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(mdview.baseUrl);
+
+    // 同階層 (root にある sibling.md) の link は .mdview-files-list 直下 li > a
+    const topLink = page.locator(
+      ".mdview-files-list > li > a",
+      { hasText: "sibling.md" },
+    );
+    await expect(topLink).toBeVisible();
+    // サブディレクトリ (guides/basics.md) の link は .mdview-files-directory > ul > li > a
+    const subLink = page.locator(
+      ".mdview-files-directory > ul > li > a",
+      { hasText: "basics.md" },
+    );
+    await expect(subLink).toBeVisible();
+
+    const topPad = await topLink.evaluate(
+      (el) => parseFloat(getComputedStyle(el).paddingLeft),
+    );
+    const subPad = await subLink.evaluate(
+      (el) => parseFloat(getComputedStyle(el).paddingLeft),
+    );
+    // インデント差は少なくとも 8px 以上 (1.4em - 0.6em = 0.8em ≒ 13-14px @0.88rem)
+    expect(subPad - topPad).toBeGreaterThanOrEqual(8);
+  });
+
+  test("ディレクトリ内 ul に階層を示す縦罫線が表示される", async ({
+    page,
+    mdview,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(mdview.baseUrl);
+    const subUl = page.locator(".mdview-files-directory > ul").first();
+    await expect(subUl).toBeVisible();
+    // ::before の content と width を取得して罫線が立っていることを確認
+    const styles = await subUl.evaluate((el) => {
+      const cs = getComputedStyle(el, "::before");
+      return {
+        content: cs.content,
+        position: cs.position,
+        width: cs.width,
+        backgroundColor: cs.backgroundColor,
+      };
+    });
+    expect(styles.content).not.toBe("none");
+    expect(styles.position).toBe("absolute");
+    expect(parseFloat(styles.width)).toBeGreaterThan(0);
   });
 });
 

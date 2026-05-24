@@ -375,6 +375,97 @@ describe("createMdviewServer — edit endpoints", () => {
     );
   });
 
+  test("bold (**) を含む段落でも loose match でコメントが追加される (block-level な before/after を含む)", async () => {
+    // 段落 source: "本文を**範囲選択して右クリック**すると、その場でコメントを追加できます。"
+    // DOM textContent: "本文を範囲選択して右クリックすると、その場でコメントを追加できます。"
+    // 選択範囲: "範囲選択して右クリックすると、その場で"
+    // before / after は captureSelectionContext (main.textContent ベース) を模し、
+    // heading や list prefix を含む形にする
+    const dir2 = mkdtempSync(path.join(tmpdir(), "mdview-comment-loose-"));
+    const md = path.join(dir2, "bold.md");
+    writeFileSync(
+      md,
+      [
+        "# Bold",
+        "",
+        "## 特徴",
+        "",
+        "- [x] 範囲選択 → 右クリックでコメント追加",
+        "",
+        "## コメント",
+        "",
+        "本文を**範囲選択して右クリック**すると、その場でコメントを追加できます。既存例:",
+        "",
+      ].join("\n"),
+    );
+    const srv = await createMdviewServer({ filePath: md, port: 0 });
+    try {
+      const url = `http://127.0.0.1:${srv.port}/__mdview/edit/comment`;
+      const r = await fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          selectedText: "範囲選択して右クリックすると、その場で",
+          // DOM の textContent から取った 40 chars の前後 (heading / list prefix が消える)
+          before: "コメント追加\n\nコメント\n本文を",
+          after: "コメントを追加できます。既存例:",
+          comment: "loose-match で取得",
+        }),
+      });
+      assert.equal(r.status, 200);
+      const body = await r.json();
+      assert.equal(body.ok, true);
+      const src = readFileSync(md, "utf8");
+      // bold 記号を含む実際の range が span でラップされる
+      assert.match(
+        src,
+        /<span class="mdview-comment-mark" data-mdview-comment-id="1">\*\*範囲選択して右クリック\*\*すると、その場で<\/span>/,
+      );
+      assert.match(src, /<!--mdview-comment\[1\]: loose-match で取得-->/);
+    } finally {
+      await srv.close();
+    }
+  });
+
+  test("selectedText が source 内で複数箇所一致する場合は before/after hint で絞り込む", async () => {
+    const dir2 = mkdtempSync(path.join(tmpdir(), "mdview-comment-ambig-"));
+    const md = path.join(dir2, "ambig.md");
+    writeFileSync(
+      md,
+      [
+        "# Ambig",
+        "",
+        "リンゴについて: リンゴは赤い果物です。",
+        "",
+        "ミカンについて: リンゴは赤い果物です。違うリンゴの話。",
+        "",
+      ].join("\n"),
+    );
+    const srv = await createMdviewServer({ filePath: md, port: 0 });
+    try {
+      const url = `http://127.0.0.1:${srv.port}/__mdview/edit/comment`;
+      const r = await fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          selectedText: "リンゴは赤い果物です",
+          before: "ミカンについて: ",
+          after: "。違うリンゴの話",
+          comment: "hint で絞り込み",
+        }),
+      });
+      assert.equal(r.status, 200);
+      const src = readFileSync(md, "utf8");
+      // 2 つ目の段落 (「ミカンについて」直後) の方が wrap される
+      assert.match(
+        src,
+        /ミカンについて: <span class="mdview-comment-mark" data-mdview-comment-id="1">リンゴは赤い果物です<\/span>。違うリンゴの話。/,
+      );
+    } finally {
+      await srv.close();
+    }
+  });
+
   test("選択範囲がソースに見つからない場合 422 を返す", async () => {
     const r = await fetch(`${baseUrl}/__mdview/edit/comment`, {
       method: "POST",
@@ -392,6 +483,126 @@ describe("createMdviewServer — edit endpoints", () => {
     assert.equal(body.code, "selection-not-found");
   });
 
+  test("POST /__mdview/edit/comment/delete で span が unwrap され body コメントも消える", async () => {
+    const dir2 = mkdtempSync(path.join(tmpdir(), "mdview-comment-del-"));
+    const md = path.join(dir2, "with-comment.md");
+    writeFileSync(
+      md,
+      [
+        "# Doc",
+        "",
+        'これは<span class="mdview-comment-mark" data-mdview-comment-id="3">注目</span>です。',
+        "",
+        "<!--mdview-comment[3]: 削除対象の本文-->",
+        "",
+      ].join("\n"),
+    );
+    const srv = await createMdviewServer({ filePath: md, port: 0 });
+    try {
+      const r = await fetch(
+        `http://127.0.0.1:${srv.port}/__mdview/edit/comment/delete`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ id: 3 }),
+        },
+      );
+      assert.equal(r.status, 200);
+      const body = await r.json();
+      assert.equal(body.ok, true);
+      const src = readFileSync(md, "utf8");
+      // span が解除されて本文だけ残る
+      assert.match(src, /これは注目です。/);
+      assert.doesNotMatch(src, /mdview-comment-mark/);
+      assert.doesNotMatch(src, /mdview-comment\[3\]/);
+    } finally {
+      await srv.close();
+    }
+  });
+
+  test("存在しない id の削除は 404 を返す", async () => {
+    const dir2 = mkdtempSync(path.join(tmpdir(), "mdview-comment-del-404-"));
+    const md = path.join(dir2, "doc.md");
+    writeFileSync(md, "# Empty\n\n本文\n");
+    const srv = await createMdviewServer({ filePath: md, port: 0 });
+    try {
+      const r = await fetch(
+        `http://127.0.0.1:${srv.port}/__mdview/edit/comment/delete`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ id: 99 }),
+        },
+      );
+      assert.equal(r.status, 404);
+      const body = await r.json();
+      assert.equal(body.code, "comment-not-found");
+    } finally {
+      await srv.close();
+    }
+  });
+
+  test("不正な id は 400 を返す", async () => {
+    const dir2 = mkdtempSync(path.join(tmpdir(), "mdview-comment-del-400-"));
+    const md = path.join(dir2, "doc.md");
+    writeFileSync(md, "# Empty\n\n本文\n");
+    const srv = await createMdviewServer({ filePath: md, port: 0 });
+    try {
+      const r = await fetch(
+        `http://127.0.0.1:${srv.port}/__mdview/edit/comment/delete`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ id: "abc" }),
+        },
+      );
+      assert.equal(r.status, 400);
+      const body = await r.json();
+      assert.equal(body.code, "invalid-id");
+    } finally {
+      await srv.close();
+    }
+  });
+
+  test("複数コメントのうち指定 id だけが削除され他は維持される", async () => {
+    const dir2 = mkdtempSync(path.join(tmpdir(), "mdview-comment-del-many-"));
+    const md = path.join(dir2, "doc.md");
+    writeFileSync(
+      md,
+      [
+        "# Doc",
+        "",
+        'A は <span class="mdview-comment-mark" data-mdview-comment-id="1">注目1</span> です。',
+        'B は <span class="mdview-comment-mark" data-mdview-comment-id="2">注目2</span> です。',
+        "",
+        "<!--mdview-comment[1]: 本文1-->",
+        "<!--mdview-comment[2]: 本文2-->",
+        "",
+      ].join("\n"),
+    );
+    const srv = await createMdviewServer({ filePath: md, port: 0 });
+    try {
+      const r = await fetch(
+        `http://127.0.0.1:${srv.port}/__mdview/edit/comment/delete`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ id: 1 }),
+        },
+      );
+      assert.equal(r.status, 200);
+      const src = readFileSync(md, "utf8");
+      // id=1 の span / body は消える
+      assert.doesNotMatch(src, /data-mdview-comment-id="1"/);
+      assert.doesNotMatch(src, /mdview-comment\[1\]:/);
+      // id=2 は維持される
+      assert.match(src, /data-mdview-comment-id="2"/);
+      assert.match(src, /mdview-comment\[2\]: 本文2-->/);
+    } finally {
+      await srv.close();
+    }
+  });
+
   test("コメント本体が空なら 400 を返す", async () => {
     const r = await fetch(`${baseUrl}/__mdview/edit/comment`, {
       method: "POST",
@@ -404,6 +615,111 @@ describe("createMdviewServer — edit endpoints", () => {
       }),
     });
     assert.equal(r.status, 400);
+  });
+});
+
+describe("createMdviewServer — edit endpoints (SPA 遷移後の別ファイル編集)", () => {
+  let dir;
+  let entryPath;
+  let subPath;
+  let server;
+  let baseUrl;
+
+  before(async () => {
+    dir = mkdtempSync(path.join(tmpdir(), "mdview-edit-spa-"));
+    entryPath = path.join(dir, "index.md");
+    writeFileSync(entryPath, "# Entry\n\n- [ ] entry-task\n");
+
+    const subDir = path.join(dir, "guides");
+    mkdirSync(subDir);
+    subPath = path.join(subDir, "basics.md");
+    writeFileSync(
+      subPath,
+      [
+        "# Basics",
+        "",
+        "- [ ] sub-first",
+        "- [ ] sub-second",
+        "",
+        "サブの本文に対象文字列を含めます。",
+        "",
+      ].join("\n"),
+    );
+
+    server = await createMdviewServer({ filePath: entryPath, port: 0 });
+    baseUrl = `http://127.0.0.1:${server.port}`;
+  });
+
+  after(async () => {
+    await server.close();
+  });
+
+  test("POST /__mdview/edit/checkbox に path を指定するとサブディレクトリの md が更新される", async () => {
+    const r = await fetch(`${baseUrl}/__mdview/edit/checkbox`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ path: "guides/basics.md", index: 1, checked: true }),
+    });
+    assert.equal(r.status, 200);
+    const subAfter = readFileSync(subPath, "utf8");
+    assert.match(subAfter, /- \[ \] sub-first/);
+    assert.match(subAfter, /- \[x\] sub-second/);
+    const entryAfter = readFileSync(entryPath, "utf8");
+    assert.match(entryAfter, /- \[ \] entry-task/);
+  });
+
+  test("POST /__mdview/edit/comment に path を指定するとサブディレクトリの md にコメントが追記される", async () => {
+    const r = await fetch(`${baseUrl}/__mdview/edit/comment`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        path: "guides/basics.md",
+        selectedText: "対象文字列",
+        before: "サブの本文に",
+        after: "を含めます",
+        comment: "SPA 経由のコメント",
+      }),
+    });
+    assert.equal(r.status, 200);
+    const body = await r.json();
+    assert.equal(body.ok, true);
+    const subAfter = readFileSync(subPath, "utf8");
+    assert.match(
+      subAfter,
+      /<span class="mdview-comment-mark" data-mdview-comment-id="1">対象文字列<\/span>/,
+    );
+    assert.match(subAfter, /<!--mdview-comment\[1\]: SPA 経由のコメント-->/);
+  });
+
+  test("scope 外の path (../) は 403", async () => {
+    const r = await fetch(`${baseUrl}/__mdview/edit/checkbox`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ path: "../escape.md", index: 0, checked: true }),
+    });
+    assert.equal(r.status, 403);
+    const body = await r.json();
+    assert.equal(body.code, "forbidden-path");
+  });
+
+  test(".md でない path は 403", async () => {
+    const r = await fetch(`${baseUrl}/__mdview/edit/checkbox`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ path: "guides/basics.txt", index: 0, checked: true }),
+    });
+    assert.equal(r.status, 403);
+  });
+
+  test("path 未指定なら起動 md (index.md) が編集対象になる (後方互換)", async () => {
+    const r = await fetch(`${baseUrl}/__mdview/edit/checkbox`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ index: 0, checked: true }),
+    });
+    assert.equal(r.status, 200);
+    const entryAfter = readFileSync(entryPath, "utf8");
+    assert.match(entryAfter, /- \[x\] entry-task/);
   });
 });
 

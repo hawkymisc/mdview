@@ -147,7 +147,8 @@ main.markdown-body input.mdview-task-checkbox:disabled {
   font-weight: normal;
 }
 
-#mdview-context-menu {
+#mdview-context-menu,
+#mdview-comment-mark-menu {
   position: absolute;
   background: var(--bg);
   border: 1px solid var(--border);
@@ -158,8 +159,10 @@ main.markdown-body input.mdview-task-checkbox:disabled {
   min-width: 12rem;
   font-size: 0.9rem;
 }
-#mdview-context-menu[hidden] { display: none; }
-#mdview-context-menu button {
+#mdview-context-menu[hidden],
+#mdview-comment-mark-menu[hidden] { display: none; }
+#mdview-context-menu button,
+#mdview-comment-mark-menu button {
   display: block;
   width: 100%;
   background: transparent;
@@ -171,7 +174,9 @@ main.markdown-body input.mdview-task-checkbox:disabled {
   cursor: pointer;
 }
 #mdview-context-menu button:hover,
-#mdview-context-menu button:focus-visible {
+#mdview-context-menu button:focus-visible,
+#mdview-comment-mark-menu button:hover,
+#mdview-comment-mark-menu button:focus-visible {
   background: var(--code-bg);
   outline: none;
 }
@@ -481,6 +486,49 @@ main.markdown-body .mdview-html-source {
   margin: 0 0 0.5em;
   padding: 0 0.4em;
 }
+.mdview-files-toggle-heading {
+  margin: 0 0 0.4em;
+  padding: 0;
+}
+.mdview-files-toggle {
+  appearance: none;
+  background: transparent;
+  border: 0;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 0.35em;
+  padding: 0.25em 0.4em;
+  margin: 0;
+  font: inherit;
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+  cursor: pointer;
+  border-radius: 4px;
+  text-align: left;
+}
+.mdview-files-toggle:hover { color: var(--fg); }
+.mdview-files-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.mdview-files-chevron {
+  display: inline-block;
+  font-size: 0.85em;
+  transition: transform 0.12s ease;
+}
+.mdview-files-toggle[aria-expanded="false"] .mdview-files-chevron {
+  transform: rotate(-90deg);
+}
+.mdview-files-body {
+  overflow: hidden;
+  transition: max-height 0.18s ease;
+}
+.mdview-files-section[data-collapsed="true"] .mdview-files-body {
+  display: none;
+}
 .mdview-toc-list,
 .mdview-files-list {
   list-style: none;
@@ -561,6 +609,24 @@ main.markdown-body .mdview-html-source {
   font-weight: 600;
   color: var(--muted);
   padding: 0.5em 0.6em 0.25em;
+}
+/* サブディレクトリ配下のファイルは left padding を増やして階層を視覚化する。
+   インデント幅は TOC の h3 (1.4em) と揃える。
+   tree 風の縦罫線を ::before で表現し、ぶら下がり感を出す */
+.mdview-files-directory > ul {
+  position: relative;
+}
+.mdview-files-directory > ul::before {
+  content: "";
+  position: absolute;
+  left: 0.95em;
+  top: 0.15em;
+  bottom: 0.15em;
+  width: 1px;
+  background: var(--border);
+}
+.mdview-files-directory > ul > li > a {
+  padding-left: 1.4em;
 }
 .mdview-toc-empty,
 .mdview-files-empty {
@@ -885,7 +951,11 @@ const SCRIPT = `
         const r = await fetch("/__mdview/edit/checkbox", {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ index: idx, checked }),
+          body: JSON.stringify({
+            index: idx,
+            checked,
+            path: currentRelativePath(),
+          }),
         });
         if (!r.ok) {
           cb.checked = !checked;
@@ -958,6 +1028,19 @@ const SCRIPT = `
     return menu;
   }
 
+  function buildCommentMarkMenu() {
+    const menu = document.createElement("div");
+    menu.id = "mdview-comment-mark-menu";
+    menu.hidden = true;
+    menu.setAttribute("role", "menu");
+    // 既存 #mdview-context-menu の CSS を流用するため同じスタイルクラスは付けず、
+    // CSS 側で両 id に対して同じ rule を当てる
+    menu.innerHTML =
+      '<button type="button" data-action="delete-comment" role="menuitem">🗑 コメントを削除</button>';
+    document.body.appendChild(menu);
+    return menu;
+  }
+
   function buildCommentDialog() {
     const wrap = document.createElement("div");
     wrap.id = "mdview-comment-dialog";
@@ -981,16 +1064,25 @@ const SCRIPT = `
   function setupCommentEditing() {
     const main = document.querySelector("main.markdown-body");
     if (!main) return;
+    // SPA 遷移後の再呼出時に menu / dialog を 2 つ作らないよう冪等化
+    if (main.dataset.mdviewCommentEditingReady === "1") return;
+    main.dataset.mdviewCommentEditingReady = "1";
     const menu = buildContextMenu();
+    const markMenu = buildCommentMarkMenu();
     const dialog = buildCommentDialog();
     const dialogTarget = dialog.querySelector(".mdview-dialog-target");
     const textarea = dialog.querySelector("textarea");
     const form = dialog.querySelector("form");
 
     let pending = null;
+    let pendingDeleteId = null;
 
     function hideMenu() {
       if (!menu.hidden) menu.hidden = true;
+    }
+    function hideMarkMenu() {
+      if (!markMenu.hidden) markMenu.hidden = true;
+      pendingDeleteId = null;
     }
     function openDialog(selection) {
       pending = selection;
@@ -1006,8 +1098,21 @@ const SCRIPT = `
     }
 
     main.addEventListener("contextmenu", (e) => {
-      // コメントマーカ自体への contextmenu はネイティブメニュー優先
-      if (e.target.closest(".mdview-comment-mark")) return;
+      // コメントマーカへの右クリックは「削除」専用 menu を出す
+      const mark = e.target.closest(".mdview-comment-mark");
+      if (mark) {
+        const idAttr = mark.getAttribute("data-mdview-comment-id");
+        const id = Number(idAttr);
+        if (!Number.isFinite(id) || id < 1) return;
+        e.preventDefault();
+        hideMenu();
+        pendingDeleteId = id;
+        markMenu.style.left = e.pageX + "px";
+        markMenu.style.top = e.pageY + "px";
+        markMenu.hidden = false;
+        markMenu.querySelector("button")?.focus();
+        return;
+      }
       const sel = window.getSelection();
       if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return;
       const range = sel.getRangeAt(0);
@@ -1016,6 +1121,7 @@ const SCRIPT = `
       if (!text || !text.trim()) return;
       e.preventDefault();
       pending = captureSelectionContext(range, main);
+      hideMarkMenu();
       menu.style.left = e.pageX + "px";
       menu.style.top = e.pageY + "px";
       menu.hidden = false;
@@ -1024,12 +1130,13 @@ const SCRIPT = `
     });
 
     document.addEventListener("click", (e) => {
-      if (menu.hidden) return;
-      if (!menu.contains(e.target)) hideMenu();
+      if (!menu.hidden && !menu.contains(e.target)) hideMenu();
+      if (!markMenu.hidden && !markMenu.contains(e.target)) hideMarkMenu();
     });
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
         hideMenu();
+        hideMarkMenu();
         if (dialog.getAttribute("data-open") === "true") closeDialog();
       }
     });
@@ -1040,6 +1147,32 @@ const SCRIPT = `
       if (btn.dataset.action === "add-comment") {
         hideMenu();
         if (pending) openDialog(pending);
+      }
+    });
+
+    markMenu.addEventListener("click", async (e) => {
+      const btn = e.target.closest("button[data-action]");
+      if (!btn) return;
+      if (btn.dataset.action !== "delete-comment") return;
+      const id = pendingDeleteId;
+      hideMarkMenu();
+      if (id == null) return;
+      if (!window.confirm("このコメントを削除しますか?")) return;
+      try {
+        const r = await fetch("/__mdview/edit/comment/delete", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ id, path: currentRelativePath() }),
+        });
+        if (!r.ok) {
+          const data = await r.json().catch(() => ({}));
+          window.alert(
+            "コメント削除に失敗: " + (data.error || ("HTTP " + r.status)),
+          );
+        }
+        // 成功時はサーバの reload 通知で content が再描画される
+      } catch (err) {
+        window.alert("コメント削除中にエラー: " + err.message);
       }
     });
 
@@ -1071,7 +1204,11 @@ const SCRIPT = `
       }
       const comment = textarea.value.trim();
       if (!comment) return;
-      const submission = { ...pending, comment };
+      const submission = {
+        ...pending,
+        comment,
+        path: currentRelativePath(),
+      };
       const submitBtn = form.querySelector("button[data-action='submit']");
       submitBtn.disabled = true;
       try {
@@ -1210,6 +1347,34 @@ const SCRIPT = `
     if (!p) return "/";
     let s = p.startsWith("/") ? p.slice(1) : p;
     return "/" + encodeURI(s);
+  }
+
+  // ファイル一覧セクションの折り畳み (open/closed) を localStorage で永続化。
+  function setupFilesToggle() {
+    const section = document.querySelector(".mdview-files-section");
+    const toggle = document.querySelector(".mdview-files-toggle");
+    if (!section || !toggle) return;
+    if (section.dataset.mdviewFilesReady === "1") return;
+    section.dataset.mdviewFilesReady = "1";
+
+    const KEY = "mdview:files:open";
+    let stored = null;
+    try { stored = localStorage.getItem(KEY); } catch { /* private mode */ }
+    const initialOpen = stored === "closed" ? false : true;
+    applyFilesOpen(initialOpen);
+
+    toggle.addEventListener("click", () => {
+      const isOpen = toggle.getAttribute("aria-expanded") === "true";
+      applyFilesOpen(!isOpen);
+      try {
+        localStorage.setItem(KEY, !isOpen ? "open" : "closed");
+      } catch { /* private mode */ }
+    });
+
+    function applyFilesOpen(open) {
+      toggle.setAttribute("aria-expanded", open ? "true" : "false");
+      section.setAttribute("data-collapsed", open ? "false" : "true");
+    }
   }
 
   let _filesRoot = null;
@@ -1501,6 +1666,7 @@ const SCRIPT = `
     setupCheckboxEditing();
     setupCommentEditing();
     setupSidebarToggle();
+    setupFilesToggle();
     renderToc();
     setupActiveSection();
     loadFileList();
@@ -1600,16 +1766,26 @@ const THEME_SWITCHER_HTML = `<div class="theme-switcher" data-state="closed">
 
 const SIDEBAR_HTML = `<aside class="mdview-sidebar" aria-label="ドキュメントナビゲーション">
   <div id="mdview-sidebar-body" class="mdview-sidebar-body">
+    <section class="mdview-sidebar-section mdview-files-section">
+      <h2 class="mdview-sidebar-heading mdview-files-toggle-heading">
+        <button type="button"
+                class="mdview-files-toggle"
+                aria-expanded="true"
+                aria-controls="mdview-files-body">
+          <span class="mdview-files-chevron" aria-hidden="true">▾</span>
+          <span class="mdview-files-label">ファイル</span>
+        </button>
+      </h2>
+      <div id="mdview-files-body" class="mdview-files-body">
+        <nav class="mdview-files" aria-label="ファイル一覧">
+          <ul class="mdview-files-list"></ul>
+        </nav>
+      </div>
+    </section>
     <section class="mdview-sidebar-section" aria-labelledby="mdview-toc-heading">
       <h2 id="mdview-toc-heading" class="mdview-sidebar-heading">目次</h2>
       <nav class="mdview-toc" aria-label="目次">
         <ul class="mdview-toc-list" data-empty-text="(見出しがありません)"></ul>
-      </nav>
-    </section>
-    <section class="mdview-sidebar-section" aria-labelledby="mdview-files-heading">
-      <h2 id="mdview-files-heading" class="mdview-sidebar-heading">ファイル</h2>
-      <nav class="mdview-files" aria-label="ファイル一覧">
-        <ul class="mdview-files-list"></ul>
       </nav>
     </section>
   </div>

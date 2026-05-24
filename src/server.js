@@ -9,6 +9,7 @@ import { isInScannedScope, normalizeMdPath } from "./paths.js";
 const SSE_PATH = "/__mdview/events";
 const EDIT_CHECKBOX_PATH = "/__mdview/edit/checkbox";
 const EDIT_COMMENT_PATH = "/__mdview/edit/comment";
+const EDIT_COMMENT_DELETE_PATH = "/__mdview/edit/comment/delete";
 const FILES_PATH = "/__mdview/files";
 const FRAGMENT_PATH = "/__mdview/fragment";
 const WATCH_DEBOUNCE_MS = 75;
@@ -309,6 +310,20 @@ function readJsonBody(req, maxBytes) {
   });
 }
 
+// edit endpoint の対象ファイルを解決する。body.path 未指定なら起動 md、
+// 指定時は scope 内の .md にのみ許可する。
+function resolveEditTarget(rootDir, absFile, rawPath) {
+  if (rawPath === undefined || rawPath === null || rawPath === "") {
+    return absFile;
+  }
+  if (typeof rawPath !== "string") return null;
+  const normalized = normalizeMdPath(rawPath);
+  if (!normalized) return null;
+  if (!normalized.toLowerCase().endsWith(".md")) return null;
+  if (!isInScannedScope(normalized)) return null;
+  return safeResolve(rootDir, normalized);
+}
+
 // Markdown 内の N 番目のタスクリストチェックボックスを toggle する。
 // `[ ]`, `[x]`, `[X]` のいずれもマッチさせ、checked パラメータに従って差し替える。
 export async function applyCheckboxEdit(filePath, index, checked) {
@@ -339,6 +354,37 @@ export async function applyCheckboxEdit(filePath, index, checked) {
 // 範囲選択された text を <span class="mdview-comment-mark" ...> でラップし、
 // ファイル末尾に <!--mdview-comment[id]: body--> を追記する。
 // before / after は DOM 上の前後コンテキストで、ソース内での一意特定に使う。
+
+const REGEX_ESCAPE = /[.*+?^${}()|[\]\\]/g;
+// inline markdown 記号 + 連続 whitespace (改行除く) を「source 上で任意挿入されているかも」と吸収するパターン。
+// DOM の textContent では `**bold**` の `**` や `` `code` `` の `` ` `` が消えているため、
+// 厳密マッチでは selection が source 上で見つからない。改行は段落跨ぎを防ぐため吸収しない。
+const INLINE_FILLER = "[ \\t*_`~]*";
+
+function escapeForRegex(s) {
+  return s.replace(REGEX_ESCAPE, "\\$&");
+}
+
+// loose regex で search を試行し、一意マッチなら { start, end }、見つからなければ null、複数なら "ambiguous"
+// allowEdgeFiller=true なら needle の先頭末尾にも INLINE_FILLER を許容する
+// (selectedText 単独の locate に使う: source 上の bold 記号開始端も吸収するため)
+function looseLocate(haystack, needle, allowEdgeFiller = false) {
+  const chars = Array.from(needle);
+  let pattern = chars.map(escapeForRegex).join(INLINE_FILLER);
+  if (allowEdgeFiller) pattern = INLINE_FILLER + pattern + INLINE_FILLER;
+  const re = new RegExp(pattern, "g");
+  const matches = [];
+  let m;
+  while ((m = re.exec(haystack)) !== null) {
+    matches.push({ index: m.index, length: m[0].length });
+    if (matches.length > 1) break;
+    if (m.index === re.lastIndex) re.lastIndex++;
+  }
+  if (matches.length === 0) return null;
+  if (matches.length > 1) return "ambiguous";
+  return { start: matches[0].index, end: matches[0].index + matches[0].length };
+}
+
 export async function applyCommentInsert(
   filePath,
   { selectedText, before = "", after = "", comment },
@@ -355,24 +401,63 @@ export async function applyCommentInsert(
   }
   const raw = await readFile(filePath, "utf8");
   const search = before + selectedText + after;
+  let start;
+  let end;
   const idx = raw.indexOf(search);
-  if (idx < 0) {
-    const e = new Error("selection not found in source");
-    e.code = "selection-not-found";
-    throw e;
-  }
-  const dup = raw.indexOf(search, idx + 1);
-  if (dup >= 0) {
-    const e = new Error("selection is ambiguous");
-    e.code = "selection-ambiguous";
-    throw e;
+  if (idx >= 0) {
+    const dup = raw.indexOf(search, idx + 1);
+    if (dup >= 0) {
+      const e = new Error("selection is ambiguous");
+      e.code = "selection-ambiguous";
+      throw e;
+    }
+    start = idx + before.length;
+    end = start + selectedText.length;
+  } else {
+    // 厳密一致失敗時の loose 経路:
+    // before/after は main.textContent ベースで block-level 構造 (heading prefix `## `,
+    // list prefix `- [x] `, 段落間改行) を含むため、これらを吸収する一般化は困難。
+    // 代わりに selectedText 単独で source を loose locate し、一意なら採用。
+    // 複数候補の場合のみ before の「最後の改行以降の連続文字列」を hint として絞り込む。
+    const located = looseLocate(raw, selectedText, true);
+    if (located === null) {
+      const e = new Error("selection not found in source");
+      e.code = "selection-not-found";
+      throw e;
+    }
+    if (located === "ambiguous") {
+      const hintBefore = before.split(/\n/).pop() ?? "";
+      const hintAfter = after.split(/\n/)[0] ?? "";
+      if (!hintBefore && !hintAfter) {
+        const e = new Error("selection is ambiguous");
+        e.code = "selection-ambiguous";
+        throw e;
+      }
+      const hinted = hintBefore + selectedText + hintAfter;
+      const reloc = looseLocate(raw, hinted);
+      if (reloc === null || reloc === "ambiguous") {
+        const e = new Error("selection is ambiguous");
+        e.code = "selection-ambiguous";
+        throw e;
+      }
+      const inner = raw.slice(reloc.start, reloc.end);
+      const innerLoc = looseLocate(inner, selectedText, true);
+      if (innerLoc === null || innerLoc === "ambiguous") {
+        const e = new Error("selection is ambiguous");
+        e.code = "selection-ambiguous";
+        throw e;
+      }
+      start = reloc.start + innerLoc.start;
+      end = reloc.start + innerLoc.end;
+    } else {
+      start = located.start;
+      end = located.end;
+    }
   }
   const ids = [...raw.matchAll(/<!--\s*mdview-comment\[(\d+)\]:/g)].map((m) =>
     Number(m[1]),
   );
   const newId = (ids.length ? Math.max(...ids) : 0) + 1;
-  const start = idx + before.length;
-  const end = start + selectedText.length;
   const head = raw.slice(0, start);
   const middle = raw.slice(start, end);
   const tail = raw.slice(end);
@@ -388,6 +473,35 @@ export async function applyCommentInsert(
   next += `<!--mdview-comment[${newId}]: ${safeBody}-->\n`;
   await writeFile(filePath, next, "utf8");
   return newId;
+}
+
+// 既存コメントを削除する。
+// - <span class="mdview-comment-mark" data-mdview-comment-id="N">...</span> の中身だけ残す
+// - <!--mdview-comment[N]: ...--> を削除 (前後の空白行は維持)
+// 該当 id が存在しなければ "comment-not-found"
+export async function applyCommentDelete(filePath, id) {
+  if (!Number.isInteger(id) || id < 1) {
+    const e = new Error("invalid id");
+    e.code = "invalid-id";
+    throw e;
+  }
+  const raw = await readFile(filePath, "utf8");
+  const spanRe = new RegExp(
+    `<span class="mdview-comment-mark" data-mdview-comment-id="${id}">([\\s\\S]*?)</span>`,
+  );
+  if (!spanRe.test(raw)) {
+    const e = new Error("comment not found");
+    e.code = "comment-not-found";
+    throw e;
+  }
+  let next = raw.replace(spanRe, (_m, inner) => inner);
+  // コメント本体 (`<!--mdview-comment[N]: body-->`) を行ごと削除する。
+  // 前後の改行も一緒に除き、空行の連続が増えないようにする
+  const bodyRe = new RegExp(
+    `[ \\t]*<!--\\s*mdview-comment\\[${id}\\]:[\\s\\S]*?-->[ \\t]*\\r?\\n?`,
+  );
+  next = next.replace(bodyRe, "");
+  await writeFile(filePath, next, "utf8");
 }
 
 export function createMdviewServer({ filePath, port = 0, host = "127.0.0.1" }) {
@@ -490,7 +604,16 @@ export function createMdviewServer({ filePath, port = 0, host = "127.0.0.1" }) {
         }
         try {
           const body = await readJsonBody(req, MAX_EDIT_BODY_BYTES);
-          await applyCheckboxEdit(absFile, body.index, !!body.checked);
+          const target = resolveEditTarget(rootDir, absFile, body.path);
+          if (!target) {
+            sendJson(res, 403, {
+              ok: false,
+              error: "forbidden path",
+              code: "forbidden-path",
+            });
+            return;
+          }
+          await applyCheckboxEdit(target, body.index, !!body.checked);
           sendJson(res, 200, { ok: true });
         } catch (e) {
           const status = e.code === "checkbox-not-found" ? 404 : 400;
@@ -510,13 +633,51 @@ export function createMdviewServer({ filePath, port = 0, host = "127.0.0.1" }) {
         }
         try {
           const body = await readJsonBody(req, MAX_EDIT_BODY_BYTES);
-          const id = await applyCommentInsert(absFile, body);
+          const target = resolveEditTarget(rootDir, absFile, body.path);
+          if (!target) {
+            sendJson(res, 403, {
+              ok: false,
+              error: "forbidden path",
+              code: "forbidden-path",
+            });
+            return;
+          }
+          const id = await applyCommentInsert(target, body);
           sendJson(res, 200, { ok: true, id });
         } catch (e) {
           const status =
             e.code === "selection-not-found" || e.code === "selection-ambiguous"
               ? 422
               : 400;
+          sendJson(res, status, {
+            ok: false,
+            error: e.message,
+            code: e.code,
+          });
+        }
+        return;
+      }
+
+      if (pathname === EDIT_COMMENT_DELETE_PATH) {
+        if (req.method !== "POST") {
+          sendJson(res, 405, { ok: false, error: "method not allowed" });
+          return;
+        }
+        try {
+          const body = await readJsonBody(req, MAX_EDIT_BODY_BYTES);
+          const target = resolveEditTarget(rootDir, absFile, body.path);
+          if (!target) {
+            sendJson(res, 403, {
+              ok: false,
+              error: "forbidden path",
+              code: "forbidden-path",
+            });
+            return;
+          }
+          await applyCommentDelete(target, Number(body.id));
+          sendJson(res, 200, { ok: true });
+        } catch (e) {
+          const status = e.code === "comment-not-found" ? 404 : 400;
           sendJson(res, status, {
             ok: false,
             error: e.message,
